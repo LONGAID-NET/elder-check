@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "elder-check"
+version = "0.1.0"
+description = "适老化自查命令行工具：对网页/H5 出可重跑的适老化检查报告（只测 6 项 DOM/CSS 可自动判分项）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "playwright>=1.40",
+]
+
+[project.scripts]
+elder-check = "elder_check.__main__:main"
+
+[tool.setuptools]
+packages = ["elder_check"]

@@ -1,0 +1,2 @@
+# elder-check 运行依赖：仅 playwright（含 Chromium）
+playwright>=1.40
