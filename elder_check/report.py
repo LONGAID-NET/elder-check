@@ -62,6 +62,11 @@ def render(m: RawMetrics, report_no: str) -> str:
     lines.append(f"# 适老化规则体检报告 · 编号 {report_no}")
     lines.append("")
     lines.append(f"- 对象 URL：{m.url}")
+    lines.append(f"- 页面标题：{m.title or '（无标题）'}")
+    if m.click_used:
+        lines.append(f"- 入口点击：`{m.click_used}`")
+    if m.final_url and m.final_url != m.url:
+        lines.append(f"- 最终被测 URL：{m.final_url}")
     lines.append(f"- 被测时间：{m.fetched_at}（北京时间）")
     lines.append(f"- 可测项：{N_AUTO} / 规范总项 {N_TOTAL}")
     lines.append("- 声明：本报告只列「测了什么、每项对应哪条规范、实测值、2/1/0 判分」。")
@@ -115,7 +120,7 @@ def render(m: RawMetrics, report_no: str) -> str:
                 v2 = f"{m.contrast_min:.2f}:1（采集层保守取值，非页面真实对比度）"
             else:
                 s2 = R.score_contrast(m.contrast_min)
-                v2 = _fmt_ratio(m.contrast_min)
+                v2 = f"样本最低 {_fmt_ratio(m.contrast_min)}"
 
         # 第 3 项触控目标：空集（页面无可点击目标元素）→ 不适用
         if m.touch_n == 0:
@@ -123,7 +128,7 @@ def render(m: RawMetrics, report_no: str) -> str:
             v3 = "无该元素（无触控目标），本项不适用"
         else:
             s3 = R.score_touch_size(m.touch_min_w, m.touch_min_h)
-            v3 = f"{_fmt_px(m.touch_min_w)}×{_fmt_px(m.touch_min_h)}"
+            v3 = f"{_fmt_px(m.touch_min_w)}×{_fmt_px(m.touch_min_h)}（<44×44 有 {m.touch_small_n} 个／共 {m.touch_n} 个）"
 
         # 第 4 项间距：无相邻可点击目标（或目标相互嵌套无可测间距）时「不适用」，不得判 0
         s4: int | None
@@ -170,6 +175,20 @@ def render(m: RawMetrics, report_no: str) -> str:
         lines.append(f"| 5 | viewport 缩放 | P1 可放大 | {v5} | {_score_text(s5)} |")
         lines.append(f"| 6 | 图片/按钮文字标签 | P1 可读性 | {v6} | {_score_text(s6)} |")
         lines.append("")
+        if m.skipped_bg_image:
+            lines.append(f"> ℹ️ 有 {m.skipped_bg_image} 个文字样本因背景为图片（background-image 或压在 <img> 图上）无法确定背景色，已跳过、不计入对比度。")
+            lines.append("")
+        if m.contrast_problems or m.touch_problems:
+            lines.append("**问题元素明细（供截图核对，最多 3 处）**：")
+            if m.contrast_problems:
+                lines.append("- 对比度（样本中最低，阈值 4.5:1）：")
+                for p in m.contrast_problems:
+                    lines.append(f"  - `{p.get('selector')}` ·「{p.get('text')}」· {p.get('ratio'):.2f}:1")
+            if m.touch_problems:
+                lines.append("- 触控目标（<44×44）：")
+                for p in m.touch_problems:
+                    lines.append(f"  - `{p.get('selector')}` · {p.get('w'):.1f}×{p.get('h'):.1f}px")
+            lines.append("")
         if contrast_conservative:
             lines.append("> ℹ️ 第 2 项对比度为 1.00:1，系采集层保守取值（文字色≈背景色、或背景无法可靠确定时的下限值），")
             lines.append("> 非页面真实对比度，本项判「不适用」，不据此判「不达标」。")
@@ -257,15 +276,16 @@ def render_json(m: RawMetrics, report_no: str) -> str:
                 s2, v2 = None, f"{m.contrast_min:.2f}:1（采集层保守取值，非页面真实对比度）"
             else:
                 s2 = R.score_contrast(m.contrast_min)
-                v2 = _fmt_ratio(m.contrast_min)
+                v2 = f"样本最低 {_fmt_ratio(m.contrast_min)}"
 
         # 第 3 项触控目标：空集不适用
         if m.touch_n == 0:
             s3, v3, raw3 = None, "无该元素（无触控目标），本项不适用", None
         else:
             s3 = R.score_touch_size(m.touch_min_w, m.touch_min_h)
-            v3 = f"{_fmt_px(m.touch_min_w)}×{_fmt_px(m.touch_min_h)}"
-            raw3 = {"w": m.touch_min_w, "h": m.touch_min_h, "n": m.touch_n}
+            v3 = f"{_fmt_px(m.touch_min_w)}×{_fmt_px(m.touch_min_h)}（<44×44 有 {m.touch_small_n} 个／共 {m.touch_n} 个）"
+            raw3 = {"w": m.touch_min_w, "h": m.touch_min_h, "n": m.touch_n,
+                    "small_n": m.touch_small_n, "problems": m.touch_problems}
 
         # 第 4 项间距：无相邻目标不适用
         if m.gap_min is None:
@@ -313,12 +333,18 @@ def render_json(m: RawMetrics, report_no: str) -> str:
     payload = {
         "report_no": report_no,
         "url": m.url,
+        "title": m.title,
+        "click_used": m.click_used,
+        "final_url": m.final_url,
         "fetched_at": m.fetched_at,
         "render_failed": m.render_failed,
         "auto_checked": N_AUTO,
         "total_items": N_TOTAL,
         "uncovered": 17,
         "veto_contrast": veto,
+        "skipped_bg_image": m.skipped_bg_image,
+        "contrast_problems": m.contrast_problems,
+        "touch_problems": m.touch_problems,
         "items": items,
         "errors": m.errors,
     }
