@@ -31,6 +31,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no", default=None, help="报告编号（如 TJ-001），缺省按时间自动生成")
     ap.add_argument("--timeout", type=int, default=30000, help="页面加载超时 ms（默认 30000）")
     ap.add_argument("--wait", type=int, default=3000, help="渲染后等待 ms（默认 3000）")
+    ap.add_argument("--click", default=None, help="先点入口再测（CSS 或 playwright 选择器，如 text=关怀版）")
+    ap.add_argument("--desktop", action="store_true", help="用桌面视口 1280×800 测（部分站点适老/关怀入口只在桌面可见）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出，供 CI/脚本解析")
     return ap
 
@@ -46,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     if not report_no:
         report_no = "TJ-" + datetime.datetime.now().strftime("%Y%m%d%H%M")
 
-    m = collect(args.url, timeout_ms=args.timeout, wait_ms=args.wait)
+    m = collect(args.url, timeout_ms=args.timeout, wait_ms=args.wait, click=args.click, desktop=args.desktop)
 
     # 采集层出错（未拿到页面：playwright 未装 / 浏览器起不来 / 页面超时）→
     # 不写报告、不判分，stderr 说明原因与装法，退出码 2（CI 里应显示红而非假分）。
@@ -57,6 +59,18 @@ def main(argv: list[str] | None = None) -> int:
         print("修复后重试（装法）：", file=sys.stderr)
         print("  pip install -e .", file=sys.stderr)
         print("  python -m playwright install chromium", file=sys.stderr)
+        return 2
+
+    if m.click_failed:
+        print("错误：--click 未点到入口，未生成报告（不把普通版数字当关怀版发）。原因：", file=sys.stderr)
+        for e in m.errors:
+            print(f"  - {e}", file=sys.stderr)
+        print("请核对 --click 选择器是否匹配页面里的适老/关怀版入口。", file=sys.stderr)
+        return 2
+
+    if m.page_unchanged:
+        print("错误：--click 点到了入口但页面没变化，未生成报告（不把普通版数字当关怀版发）。", file=sys.stderr)
+        print("请核对入口是否真的会切到适老/关怀版（必要时加 --desktop 或换选择器）。", file=sys.stderr)
         return 2
 
     if args.json:
