@@ -54,6 +54,124 @@ def _score_text(s: int | None) -> str:
     return "不适用" if s is None else str(s)
 
 
+def _effective_font_px(m: RawMetrics) -> float | None:
+    """官方指标与第 1 项同源的字号取值：正文样本中位数优先，空则回退 main/body。"""
+    font_px = _median(m.text_font_samples)
+    if font_px is None:
+        font_px = m.main_font_px if m.main_font_px is not None else m.body_font_px
+    return font_px
+
+
+def _pass_text(p: bool | None, none_label: str = "未测到") -> str:
+    """官方指标达标/不达标 → 文字。"""
+    if p is None:
+        return none_label
+    return "达标" if p else "不达标"
+
+
+def _official_section(m: RawMetrics) -> list[str]:
+    """官方指标一节（WZA 修订版·技术评价部分覆盖）。"""
+    mode = "PC" if not m.is_mobile else "移动"
+    lines: list[str] = []
+    lines.append("## 二、官方指标（WZA 修订版·技术评价部分覆盖）")
+    lines.append("")
+    lines.append("> 依据 中国互联网协会 wza.isc.org.cn 修订版评价体系（技术评价部分，公开 PDF，证据层级 T3）。")
+    lines.append("> 本工具只预检「技术评价」40% 里能程序化测的几项，**只覆盖技术评价的一部分**，不覆盖满意度/自评，不代表整站达标。")
+    lines.append(f"> 本次按 **{mode}** 口径测（默认移动视口；`--desktop` 用 PC 视口 1280×800 与 PC 阈值）。")
+    lines.append("")
+
+    if m.render_failed:
+        lines.append("> ⚠️ 采集失败，以下官方指标均「无法采集」，不给达标/不达标结论。")
+        lines.append("")
+        lines.append("| 指标 | 官方阈值 | 权重(PC/移动) | 实测值 | 达标? |")
+        lines.append("|---|---|---|---|---|")
+        for row in [
+            ("字体大小", "PC ≥28px / 移动 ≥18px", "1 / 3"),
+            ("非文本链接名称", "有替代文本/名称说明链接用途", "2 / 4"),
+            ("非文本控件名称", "有说明用途的名称", "2 / 4"),
+            ("页面缩放 200%", "放大 200% 内容/功能无损失、布局不变", "2 / 1"),
+        ]:
+            lines.append(f"| {row[0]} | {row[1]} | {row[2]} | —（无法采集） | 无法采集 |")
+        lines.append("")
+        return lines
+
+    font_px = _effective_font_px(m)
+    font_pass = R.official_font_pass(font_px, m.is_mobile)
+    if font_px is None:
+        font_v = "未测到"
+    elif m.text_font_samples:
+        font_v = f"正文中位 {font_px:.1f}px（样本 n={len(m.text_font_samples)}）"
+    else:
+        font_v = _fmt_px(font_px)
+
+    link_pass = R.official_nontext_pass(m.nontext_links, m.nontext_links_named)
+    link_v = f"{m.nontext_links_named}/{m.nontext_links} 有名称"
+    ctrl_pass = R.official_nontext_pass(m.nontext_controls, m.nontext_controls_named)
+    ctrl_v = f"{m.nontext_controls_named}/{m.nontext_controls} 有名称"
+    zoom_pass = R.official_zoom_pass(m.zoom_200_ok)
+    zoom_v = m.zoom_200_note or "未测到"
+    zoom_status = _pass_text(zoom_pass)
+    if zoom_pass is None and m.is_mobile and m.zoom_200_note:
+        zoom_status = "只报数字"
+
+    lines.append("| 指标 | 官方阈值 | 权重(PC/移动) | 实测值 | 达标? |")
+    lines.append("|---|---|---|---|---|")
+    lines.append(f"| 字体大小 | PC ≥28px / 移动 ≥18px | 1 / 3 | {font_v} | {_pass_text(font_pass)} |")
+    lines.append(f"| 非文本链接名称 | 有替代文本/名称说明链接用途 | 2 / 4 | {link_v} | {_pass_text(link_pass, '无该元素')} |")
+    lines.append(f"| 非文本控件名称 | 有说明用途的名称 | 2 / 4 | {ctrl_v} | {_pass_text(ctrl_pass, '无该元素')} |")
+    lines.append(f"| 页面缩放 200% | 放大 200% 内容/功能无损失、布局不变 | 2 / 1 | {zoom_v} | {zoom_status} |")
+    lines.append("")
+    lines.append("> 未实现（本版不测，非达标）：间距（字间距 ≥1px、行距 200%）、行间距（行距 1.5 倍、段距 1.5 倍）。")
+    lines.append("")
+    return lines
+
+
+def _keyboard_section(m: RawMetrics) -> list[str]:
+    """键盘与结构（试验）：只报事实，不标国标条款号。"""
+    lines: list[str] = []
+    lines.append("## 三、键盘与结构（试验）")
+    lines.append("")
+    lines.append("> 试验性检查，只报事实、不标国标条款号。程序化 Tab 遍历为启发式，非真机/读屏实测。")
+    lines.append("")
+
+    # 页面结构
+    lines.append("**页面结构**：")
+    lines.append(f"- main 区域标记：{'有' if m.structure_main else '无'}")
+    lines.append(f"- nav 导航标记：{'有' if m.structure_nav else '无'}")
+    lines.append(f"- h1 个数：{m.structure_h1}")
+    heads = " → ".join("h" + str(x) for x in m.structure_headings) if m.structure_headings else "（无标题）"
+    lines.append(f"- 标题层级序列：{heads}" + ("（有跳级）" if m.structure_heading_skip else ""))
+    lines.append(f"- html lang：{m.structure_lang or '（缺失）'}")
+    lines.append("")
+
+    # 键盘可达性
+    trap_txt = "（⚠️ 检测到焦点可能被困在一处）" if m.kb_trap else ""
+    trunc_txt = "（⚠️ 未测完：焦点离开页面，剩余未计）" if m.kb_truncated else ""
+    lines.append(f"**键盘可达性**：可见可聚焦 {m.kb_focusable} 个，Tab 走到 {m.kb_reached} 个{trap_txt}{trunc_txt}")
+    if m.kb_unreachable:
+        lines.append(f"- 走不到（{len(m.kb_unreachable)} 个）：" + "、".join("`" + s + "`" for s in m.kb_unreachable[:10]))
+    elif m.kb_truncated and m.kb_reached < m.kb_focusable:
+        lines.append(f"- 未测（{m.kb_focusable - m.kb_reached} 个）：焦点离开文档/进入 iframe，未走完，不计为走不到")
+    lines.append("")
+
+    # 焦点可见性
+    if m.kb_no_focus_visible:
+        lines.append(f"**焦点可见性**：聚焦前后边框/轮廓/背景无变化的（{len(m.kb_no_focus_visible)} 个）："
+                     + "、".join("`" + s + "`" for s in m.kb_no_focus_visible[:10]))
+    else:
+        lines.append("**焦点可见性**：未发现聚焦无可见变化的元素")
+    lines.append("")
+
+    # 取不到名称
+    if m.unnamed_elements:
+        lines.append(f"**取不到名称的链接/按钮**（{len(m.unnamed_elements)} 个）："
+                     + "、".join("`" + s + "`" for s in m.unnamed_elements[:10]))
+    else:
+        lines.append("**取不到名称的链接/按钮**：未发现")
+    lines.append("")
+    return lines
+
+
 def render(m: RawMetrics, report_no: str) -> str:
     """生成报告 Markdown 全文。"""
     render_failed = m.render_failed
@@ -198,7 +316,11 @@ def render(m: RawMetrics, report_no: str) -> str:
                          "不据此判整体合格与否。")
             lines.append("")
 
-    lines.append("## 二、本版未覆盖项（17 子项）")
+    lines.extend(_official_section(m))
+    if not render_failed:
+        lines.extend(_keyboard_section(m))
+
+    lines.append("## 四、本版未覆盖项（17 子项）")
     lines.append("")
     lines.append("| 维度 | 子项 | 未覆盖原因 |")
     lines.append("|---|---|---|")
@@ -208,7 +330,7 @@ def render(m: RawMetrics, report_no: str) -> str:
     lines.append("> 合计：17 子项（D1×1 + D2×3 + D3×3 + D4×4 + D5×3 + D6×3）。"
                  "规范总项 M = 可测 6 + 未覆盖 17 = 23。")
     lines.append("")
-    lines.append("## 三、免责声明")
+    lines.append("## 五、免责声明")
     lines.append("")
     lines.append("- 本报告由机器人程序化检测生成，仅覆盖可自动测的 DOM/CSS 项，不构成任何认证、评级或合规结论。")
     lines.append("- 检测结果基于被测页面在检测时刻的渲染快照，可能受网络、设备视口、动态加载影响。")
@@ -330,6 +452,43 @@ def render_json(m: RawMetrics, report_no: str) -> str:
                 "raw": raw, "value": v, "score": s, "status": _score_status(s),
             })
 
+    # 官方指标（WZA 修订版·技术评价部分）
+    font_px = _effective_font_px(m)
+    if m.render_failed:
+        font_v = "无法采集"
+    elif font_px is None:
+        font_v = "未测到"
+    elif m.text_font_samples:
+        font_v = f"正文中位 {font_px:.1f}px（样本 n={len(m.text_font_samples)}）"
+    else:
+        font_v = _fmt_px(font_px)
+    official = [
+        {
+            "metric": "字体大小", "threshold": "PC ≥28px / 移动 ≥18px",
+            "weights": {"pc": 1, "mobile": 3}, "mode": "PC" if not m.is_mobile else "移动",
+            "value": font_v,
+            "pass": None if m.render_failed else R.official_font_pass(font_px, m.is_mobile),
+        },
+        {
+            "metric": "非文本链接名称", "threshold": "有替代文本/名称说明链接用途",
+            "weights": {"pc": 2, "mobile": 4}, "mode": "PC" if not m.is_mobile else "移动",
+            "value": "无法采集" if m.render_failed else f"{m.nontext_links_named}/{m.nontext_links} 有名称",
+            "pass": None if m.render_failed else R.official_nontext_pass(m.nontext_links, m.nontext_links_named),
+        },
+        {
+            "metric": "非文本控件名称", "threshold": "有说明用途的名称",
+            "weights": {"pc": 2, "mobile": 4}, "mode": "PC" if not m.is_mobile else "移动",
+            "value": "无法采集" if m.render_failed else f"{m.nontext_controls_named}/{m.nontext_controls} 有名称",
+            "pass": None if m.render_failed else R.official_nontext_pass(m.nontext_controls, m.nontext_controls_named),
+        },
+        {
+            "metric": "页面缩放 200%", "threshold": "放大 200% 内容/功能无损失、布局不变",
+            "weights": {"pc": 2, "mobile": 1}, "mode": "PC" if not m.is_mobile else "移动",
+            "value": "无法采集" if m.render_failed else (m.zoom_200_note or "未测到"),
+            "pass": None if m.render_failed else R.official_zoom_pass(m.zoom_200_ok),
+        },
+    ]
+
     payload = {
         "report_no": report_no,
         "url": m.url,
@@ -345,6 +504,23 @@ def render_json(m: RawMetrics, report_no: str) -> str:
         "skipped_bg_image": m.skipped_bg_image,
         "contrast_problems": m.contrast_problems,
         "touch_problems": m.touch_problems,
+        "official": official,
+        "keyboard_structure": {
+            "structure": {
+                "main": m.structure_main,
+                "nav": m.structure_nav,
+                "h1": m.structure_h1,
+                "headings": m.structure_headings,
+                "heading_skip": m.structure_heading_skip,
+                "lang": m.structure_lang,
+            },
+            "kb_focusable": m.kb_focusable,
+            "kb_reached": m.kb_reached,
+            "kb_trap": m.kb_trap,
+            "kb_unreachable": m.kb_unreachable,
+            "kb_no_focus_visible": m.kb_no_focus_visible,
+            "unnamed_elements": m.unnamed_elements,
+        },
         "items": items,
         "errors": m.errors,
     }
