@@ -58,6 +58,15 @@ class RawMetrics:
     n_buttons: int = 0
     n_buttons_labeled: int = 0
 
+    # 官方指标（WZA 修订版·技术评价部分）
+    is_mobile: bool = True          # 本次按移动口径（--desktop 则为 PC）
+    nontext_links: int = 0          # 非文本链接数（无可见文字、含图/背景图的 a）
+    nontext_links_named: int = 0    # 其中有替代文本/名称的
+    nontext_controls: int = 0       # 非文本控件数（无可见文字/值的 button/input/role=button）
+    nontext_controls_named: int = 0
+    zoom_200_ok: bool | None = None  # 200% 缩放实测：无横向溢出=达标
+    zoom_200_note: str = ""          # 缩放实测说明
+
     # 采集层信息（非判分项）
     errors: list[str] = field(default_factory=list)
     render_failed: bool = False  # 页面渲染/加载失败，无有效采集
@@ -65,6 +74,21 @@ class RawMetrics:
     click_used: str = ""       # 点了哪个入口（--click 选择器原文）
     final_url: str = ""        # 最终被测的网址（点击后可能切到新标签页/跳转）
     page_unchanged: bool = False  # 点到了入口但页面没变化：不出报告（同 click_failed 语义）
+
+    # 键盘与结构（试验，只报事实，不标国标条款号）
+    structure_main: bool = False   # 有 main/article/[role=main] 区域标记
+    structure_nav: bool = False    # 有 nav/[role=navigation] 导航标记
+    structure_h1: int = 0          # h1 个数
+    structure_headings: list[int] = field(default_factory=list)  # 标题层级序列
+    structure_heading_skip: bool = False  # 标题跳级（如 h1→h3）
+    structure_lang: str = ""       # <html lang> 值，空串=缺失
+    unnamed_elements: list[str] = field(default_factory=list)  # 取不到名称的可见链接/按钮
+    kb_focusable: int = 0          # 可见可聚焦元素数
+    kb_reached: int = 0            # Tab 遍历里实际获得焦点的元素数
+    kb_unreachable: list[str] = field(default_factory=list)  # 键盘走不到的元素
+    kb_trap: bool = False          # 焦点被困（启发式）
+    kb_no_focus_visible: list[str] = field(default_factory=list)  # 聚焦无可见变化的元素
+    kb_truncated: bool = False   # Tab 遍历未走完（焦点离开文档/进入 iframe 等），剩余算未测不算走不到
 
 
 _JS = r"""
@@ -80,6 +104,10 @@ _JS = r"""
     skipped_bg_image: 0,
     imgs: 0, imgs_labeled: 0,
     buttons: 0, buttons_labeled: 0,
+    nontext_links: 0, nontext_links_named: 0,
+    nontext_controls: 0, nontext_controls_named: 0,
+    structure: { main: false, nav: false, h1: 0, headings: [], lang: '' },
+    unnamed: [],
   };
 
   // ---- 颜色解析 ----
@@ -214,6 +242,51 @@ _JS = r"""
     return sel;
   }
 
+  // ---- 可访问名称（AccName 实用子集）----
+  // 说明：浏览器没有暴露 getComputedAccessibleName 的通用 DOM API，这里按 W3C AccName
+  // 算法的常用子集手算，覆盖图标按钮/链接最常见的命名来源：
+  //   aria-labelledby（引用的 id 必须真实解析到元素，否则不算名称）
+  //   → aria-label → input[type=button/submit/image] 的 value/alt → title
+  //   → 内容文本 + 子 <img alt> + 子 <svg><title>
+  // 诚实口径：这是实用子集，不是完整 AccName；报告只标「有名称/无名称」，不夸大为官方认证。
+  function accName(el) {
+    const lb = el.getAttribute('aria-labelledby');
+    if (lb) {
+      let resolved = false, parts = [];
+      for (const id of lb.trim().split(/\s+/)) {
+        if (!id) continue;
+        const ref = document.getElementById(id);
+        if (ref) { resolved = true; const t = (ref.innerText || '').trim(); if (t) parts.push(t); }
+      }
+      if (resolved && parts.length > 0) return parts.join(' ');
+    }
+    const al = (el.getAttribute('aria-label') || '').trim();
+    if (al) return al;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'button' || type === 'submit' || type === 'reset') {
+        const v = (el.getAttribute('value') || '').trim();
+        if (v) return v;
+      } else if (type === 'image') {
+        const alt = (el.getAttribute('alt') || '').trim();
+        if (alt) return alt;
+      }
+    }
+    const ti = (el.getAttribute('title') || '').trim();
+    if (ti) return ti;
+    // name from content：可见文本 + 后代 img 的 alt + 后代 svg 的 <title>
+    let name = (el.innerText || '').trim();
+    el.querySelectorAll('img').forEach(function (im) {
+      const a = (im.getAttribute('alt') || '').trim();
+      if (a) name += ' ' + a;
+    });
+    el.querySelectorAll('svg title').forEach(function (tt) {
+      name += ' ' + (tt.textContent || '').trim();
+    });
+    return name.trim();
+  }
+
   // 第 5 项 viewport meta
   const vp = document.querySelector('meta[name="viewport"]');
   if (vp) out.viewport_meta = vp.getAttribute('content') || "";
@@ -322,6 +395,65 @@ _JS = r"""
     if (has) out.buttons_labeled++;
   }
 
+  // 官方指标·非文本链接：可见、无可见文字、含 img / svg / 背景图（图标链接）的 a
+  {
+    const links = document.querySelectorAll('a');
+    for (const a of links) {
+      const txt = (a.innerText || '').trim();
+      if (txt.length > 0) continue;
+      if (!isVisible(a)) continue;
+      const img = a.querySelector('img');
+      const svg = a.querySelector('svg');
+      const bg = getComputedStyle(a).backgroundImage;
+      const isIcon = img !== null || svg !== null || (bg && bg !== 'none');
+      if (!isIcon) continue; // 无文字也无图/无 svg/无背景 → 空链接，不计入非文本
+      out.nontext_links++;
+      if (accName(a)) out.nontext_links_named++;
+    }
+  }
+
+  // 官方指标·非文本控件：可见、无可见文字/值的 button/input/[role=button]（图标控件）
+  {
+    const ctrls = document.querySelectorAll(
+      'button, input[type="button"], input[type="submit"], input[type="image"], [role="button"]'
+    );
+    for (const c of ctrls) {
+      const txt = (c.innerText || '').trim();
+      const val = (c.getAttribute('value') || '').trim();
+      if (txt.length > 0 || val.length > 0) continue;
+      if (!isVisible(c)) continue;
+      out.nontext_controls++;
+      if (accName(c)) out.nontext_controls_named++;
+    }
+  }
+
+  // ---- 键盘与结构（试验）：结构标记 + 标题层级 + 页面语言 ----
+  out.structure.main = !!(document.querySelector('main, article, [role="main"]'));
+  out.structure.nav = !!(document.querySelector('nav, [role="navigation"]'));
+  out.structure.h1 = document.querySelectorAll('h1').length;
+  const heads = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6'))
+    .map(function (h) { return parseInt(h.tagName.substring(1), 10); });
+  out.structure.headings = heads;
+  {
+    let prev = 0;
+    for (const lv of heads) {
+      if (prev > 0 && lv > prev + 1) { out.structure.heading_skip = true; break; }
+      prev = lv;
+    }
+  }
+  out.structure.lang = (document.documentElement.getAttribute('lang') || '').trim();
+
+  // ---- 键盘与结构（试验）：取不到名称的可见链接/按钮 ----
+  {
+    document.querySelectorAll(
+      'a[href], button, input[type="button"], input[type="submit"], input[type="image"], [role="button"]'
+    ).forEach(function (el) {
+      if (!isVisible(el)) return;
+      if (accName(el)) return;
+      out.unnamed.push(selectorFor(el));
+    });
+  }
+
   return out;
 }
 """
@@ -334,36 +466,348 @@ def _px_gap(a: dict, b: dict) -> float:
     return max(dx, dy)
 
 
-# --click 前后页面指纹（URL + 标题 + 正文文本），用于识别「新标签页打开 / 点击后页面无变化」
+# --click 前后页面指纹，用于识别「新标签页打开 / 点击后页面无变化」。
+# 除 URL + 标题 + 正文文本外，还采集样式指纹：html/body 的 class 与 style、
+# 前 200 个文字元素的计算字号/文字色/背景色。这样「原地放大」类关怀版
+# （点入口后网址、标题、文字都不变，只靠样式把字号放大）不会被误判成「页面没变化」。
 _FP_JS = r"""
-() => ({
-  url: location.href,
-  title: document.title || "",
-  text: (document.body ? document.body.innerText : "").slice(0, 20000),
-})
+() => {
+  const styleFp = (() => {
+    const parts = [];
+    const root = document.documentElement;
+    if (root) {
+      parts.push('html:' + (root.className || '') + '|' + (root.getAttribute('style') || '') + '|' + (getComputedStyle(root).fontSize || ''));
+    }
+    if (document.body) {
+      parts.push('body:' + (document.body.className || '') + '|' + (document.body.getAttribute('style') || '') + '|' + (getComputedStyle(document.body).fontSize || ''));
+    }
+    const els = document.querySelectorAll('p, li, span, div, a, h1, h2, h3, h4, label, td, th, button');
+    let n = 0;
+    for (const el of els) {
+      if (n >= 200) break;
+      const t = (el.innerText || '').trim();
+      if (t.length < 2 || el.children.length > 0) continue;
+      const cs = getComputedStyle(el);
+      parts.push((cs.fontSize || '') + '/' + (cs.color || '') + '/' + (cs.backgroundColor || ''));
+      n++;
+    }
+    return parts.join('~');
+  })();
+  return {
+    url: location.href,
+    title: document.title || "",
+    text: (document.body ? document.body.innerText : "").slice(0, 20000),
+    style: styleFp,
+  };
+}
 """
 
 
 def _same_page(a: dict, b: dict) -> bool:
-    """点击前后页面指纹是否完全一致（URL、标题、正文文本都相同 → 页面没变化）。"""
+    """点击前后页面指纹是否完全一致（URL、标题、正文文本、样式指纹都相同 → 页面没变化）。"""
     return (
         a.get("url") == b.get("url")
         and a.get("title") == b.get("title")
         and a.get("text") == b.get("text")
+        and a.get("style") == b.get("style")
     )
 
 
-def collect(url: str, timeout_ms: int = 30000, wait_ms: int = 3000, click: str | None = None, desktop: bool = False) -> RawMetrics:
-    """用 playwright 打开 URL 并抽取 RawMetrics。
+def _measure_zoom(page, m: RawMetrics) -> None:
+    """官方指标·页面缩放 200% 实测。
 
-    click：可选，先点页面里的某个入口（CSS 或 playwright 选择器，如 `text=关怀版`）
-    等它切换/展开后再测。用于「先点进适老版/关怀版再测」这类 JS 触发的入口。
-    desktop：默认手机视口 390×844（触控尺寸/间距按手机手指）；置 True 用桌面视口
-    1280×800 + 桌面 UA（部分站点的适老/关怀版入口只在桌面头部可见）。
+    用 CSS `zoom`（Chrome 支持，会真实 reflow，等价于浏览器 Ctrl+ 放大）把整页放大到
+    200%，检查是否出现内容损失。测完还原 zoom=1。
+
+    口径：
+    - 移动窗口（390px）只报数字、不判达标/不达标：放大到 200% 后只剩 195px 宽，
+      绝大多数手机页都会横向溢出，据它判「不达标」是误判。
+    - 桌面窗口（1280px）才判：放大 200% 后无横向溢出、无 overflow-x:hidden/clip 裁剪 = 达标。
+    - 除 documentElement 横向溢出外，还要扫一遍元素：scrollWidth > clientWidth 且
+      overflow-x 为 hidden/clip（内容被裁剪而非可滚动）也算内容损失。
+
+    诚实口径：这是程序化代理（DOM 层横向溢出/裁剪），非真机视觉像素级比对；报告会写
+    「实测」与具体数字，不夸大为「官方认证通过」。
     """
+    try:
+        # 100% 基线：先标记放大前就已被 overflow-x:hidden/clip 裁剪的元素
+        # （轮播图、省略号截断的长标题本就靠裁剪显示，不能算放大引入的损失），
+        # 只把「放大 200% 后新增的」裁剪/溢出算内容损失。
+        base = page.evaluate(
+            """() => {
+              const d = document.documentElement;
+              let clipped = 0;
+              for (const el of document.querySelectorAll('*')) {
+                const cs = getComputedStyle(el);
+                const ox = cs.overflowX;
+                if (ox !== 'hidden' && ox !== 'clip') continue;
+                if (el.clientWidth === 0 || el.clientHeight === 0) continue;
+                if (el.scrollWidth > el.clientWidth + 1) {
+                  clipped++;
+                  el.setAttribute('data-eldercheck-clip-base', '1');
+                }
+              }
+              return { clipped: clipped, docOverflow: d.scrollWidth > d.clientWidth + 1 };
+            }"""
+        )
+        page.evaluate('document.documentElement.style.zoom = "2"')
+        page.wait_for_timeout(300)
+        after = page.evaluate(
+            """() => {
+              const d = document.documentElement;
+              let newClipped = 0;
+              for (const el of document.querySelectorAll('*')) {
+                const cs = getComputedStyle(el);
+                const ox = cs.overflowX;
+                if (ox !== 'hidden' && ox !== 'clip') continue;
+                if (el.clientWidth === 0 || el.clientHeight === 0) continue;
+                if (el.scrollWidth > el.clientWidth + 1) {
+                  if (!el.hasAttribute('data-eldercheck-clip-base')) newClipped++;
+                }
+              }
+              return { cw: d.clientWidth, sw: d.scrollWidth,
+                       docOverflow: d.scrollWidth > d.clientWidth + 1,
+                       newClipped: newClipped };
+            }"""
+        )
+        page.evaluate('document.documentElement.style.zoom = ""')
+        page.wait_for_timeout(150)
+        # 100% 时文档就已经横向溢出（如内容固定 1400px 而窗口 1280px）→ 不能判达标：
+        # 放大 200% 后只会更溢出。此前只看「放大后新增」的溢出，把这种基线就溢出的页误判成「达标」。
+        base_doc_overflow = base["docOverflow"]
+        new_doc_overflow = after["docOverflow"] and not base_doc_overflow
+        overflow = base_doc_overflow or new_doc_overflow or after["newClipped"] > 0
+        clip_txt = f"，{after['newClipped']} 处新增 overflow-x:hidden/clip 裁剪" if after["newClipped"] else ""
+        if m.is_mobile:
+            # 移动窗口只报数字，不判达标/不达标
+            m.zoom_200_ok = None
+            m.zoom_200_note = (
+                f"200% 放大后 clientWidth={after['cw']} vs scrollWidth={after['sw']}{clip_txt}"
+                f"（移动窗口只报数字，不判达标/不达标）"
+            )
+        else:
+            m.zoom_200_ok = not overflow
+            if base_doc_overflow:
+                tail = "（100% 时已横向溢出，放大后仍溢出，判不达标）"
+            elif overflow:
+                tail = "（放大后新增横向溢出/裁剪，内容有损失）"
+            else:
+                tail = "（无新增横向溢出/裁剪，内容已 reflow）"
+            m.zoom_200_note = (
+                f"200% 放大后 clientWidth={after['cw']} vs scrollWidth={after['sw']}{clip_txt}{tail}"
+            )
+    except Exception as e:  # noqa: BLE001
+        m.zoom_200_ok = None
+        m.zoom_200_note = f"200% 缩放实测未完成：{e}"
+
+
+_KB_JS = r"""
+() => {
+  function isVisible(el) {
+    let node = el;
+    while (node && node.nodeType === 1) {
+      if (node.tagName === 'DETAILS' && !node.open) return false; // 收起的折叠项内容不算可见
+      const cs = getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+      const op = parseFloat(cs.opacity);
+      if (!isNaN(op) && op === 0) return false;
+      const ov = cs.overflow;
+      if (ov === 'hidden' || ov === 'clip') {
+        const rr = node.getBoundingClientRect();
+        if (rr.height === 0 || rr.width === 0) return false;
+      }
+      node = node.parentElement;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    if (r.x + r.width < 0 || r.y + r.height < 0) return false;
+    return true;
+  }
+  function selectorFor(el) {
+    if (el.id) return el.tagName.toLowerCase() + '#' + el.id;
+    let sel = el.tagName.toLowerCase();
+    if (el.className && typeof el.className === 'string') {
+      const cls = el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.');
+      if (cls) sel += '.' + cls;
+    }
+    return sel;
+  }
+  // 聚焦/非聚焦样式指纹：轮廓、盒阴影、边框、背景（「焦点看不看得见」比对这些）
+  function styleFp(el) {
+    const cs = getComputedStyle(el);
+    return [
+      cs.outlineStyle, cs.outlineWidth, cs.outlineColor,
+      cs.boxShadow,
+      cs.borderStyle, cs.borderWidth, cs.borderColor,
+      cs.backgroundColor,
+    ].join('|');
+  }
+  // 向上取几层父元素的样式指纹：焦点框可能画在外层容器上（:focus-within），自身没变时看父级。
+  function ancestorFps(el, depth) {
+    const out = [];
+    let node = el.parentElement;
+    for (let k = 0; k < depth && node; k++) {
+      out.push(styleFp(node));
+      node = node.parentElement;
+    }
+    return out;
+  }
+  const SEL = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]';
+  // 单选框：同一 name 的一组 radio 只有一个 Tab 停靠点（选中的那个，或都没选时的第一个），
+  // 组内用方向键切换。其余单选框 Tab 会跳过，不能各自算一个「可聚焦」，否则会被误判「走不到」。
+  const radioRep = new Map();
+  document.querySelectorAll('input[type="radio"]').forEach(function (el) {
+    if (!el.name) return; // 无 name 的 radio 各自独立停靠
+    if (el.disabled) return;
+    if (el.getAttribute('tabindex') === '-1') return;
+    if (!isVisible(el)) return;
+    const key = (el.form ? (el.form.id || el.form.name || 'f') + '#' : '') + el.name;
+    const cur = radioRep.get(key);
+    if (cur === undefined) {
+      radioRep.set(key, el);
+    } else if (el.checked) {
+      radioRep.set(key, el); // 选中的优先代表本组
+    }
+  });
+  const radioReps = new Set(radioRep.values());
+  const out = [];
+  let seq = 0;
+  document.querySelectorAll(SEL).forEach(function (el) {
+    if (el.matches(':disabled')) return; // disabled 控件与 fieldset[disabled] 内的控件都不计入
+    if (el.closest('[inert]')) return; // inert 停用的区域整个不计入
+    if (el.getAttribute('tabindex') === '-1') return; // 不在 Tab 顺序里，不参与可达性遍历
+    if (el.tagName === 'INPUT' && el.type === 'radio' && !radioReps.has(el)) return; // 组内非代表 radio 跳过
+    if (!isVisible(el)) return;
+    if (document.activeElement === el) el.blur(); // 先移开焦点，保证 resting 是「未聚焦」
+    const resting = styleFp(el);
+    const restingParents = ancestorFps(el, 4);
+    el.setAttribute('data-eldercheck-kb', String(seq));
+    out.push({ i: seq, sel: selectorFor(el), resting: resting, restingParents: restingParents });
+    seq++;
+  });
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  return out;
+}
+"""
+
+_KB_ACTIVE_JS = r"""
+() => {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  const mi = el.getAttribute ? el.getAttribute('data-eldercheck-kb') : null;
+  if (mi === null || mi === '') return null;
+  function styleFp(el) {
+    const cs = getComputedStyle(el);
+    return [
+      cs.outlineStyle, cs.outlineWidth, cs.outlineColor,
+      cs.boxShadow,
+      cs.borderStyle, cs.borderWidth, cs.borderColor,
+      cs.backgroundColor,
+    ].join('|');
+  }
+  function ancestorFps(el, depth) {
+    const out = [];
+    let node = el.parentElement;
+    for (let k = 0; k < depth && node; k++) {
+      out.push(styleFp(node));
+      node = node.parentElement;
+    }
+    return out;
+  }
+  return { i: parseInt(mi, 10), focused: styleFp(el), focusedParents: ancestorFps(el, 4) };
+}
+"""
+
+
+def _measure_keyboard(page, m: RawMetrics) -> None:
+    """键盘与结构（试验）：键盘可达性 + 焦点可见性（Tab 遍历实测）。
+
+    结构标记、标题层级、页面语言、取不到名称的元素在 _JS 里已采（structure/unnamed），
+    这里补「键盘能不能走到」和「焦点看不看得见」两组：
+
+    - 先枚举可见可聚焦元素（a[href]/button/input/select/textarea/[tabindex]/contenteditable，
+      排除 disabled 与 tabindex=-1），给每个打标记 data-eldercheck-kb 并记录「未聚焦」样式。
+    - 从页首连按 Tab（最多 100 次），记每次焦点落在哪个元素；比对其「聚焦」样式与
+      「未聚焦」样式，完全一致 = 焦点看不见（无轮廓/边框/背景变化）。
+    - 走到的新元素数 < 可见可聚焦数、且连续超过 N+2 次 Tab 没走到新元素 → 判焦点被困。
+
+    诚实口径：这是程序化 Tab 遍历的启发式，非真机/读屏实测；只报事实，不标国标条款号。
+    """
+    try:
+        kb = page.evaluate(_KB_JS)
+        if not kb:
+            return
+        idx_map = {e["i"]: e for e in kb}
+        n = len(kb)
+        m.kb_focusable = n
+        # 从页首开始：先把焦点从 body/当前元素移开
+        page.evaluate("() => { const a = document.activeElement; if (a && a.blur) a.blur(); }")
+        reached: set[int] = set()
+        order: list[int] = []   # 首次走到元素的先后顺序，用于判断「回到页首」
+        last_new = -1
+        trap = False
+        looped = False
+        truncated = False
+        no_focus: list[str] = []
+        # 遍历上限：可见可聚焦 n 个，最多按 2n+2 次 Tab（一轮走全 + 一轮确认没被困）。
+        # 原固定 100 次在元素 >100 时会把「还没轮到 Tab 的」误判成「走不到」。
+        budget = max(2 * n + 2, 100)
+        for step in range(budget):
+            page.keyboard.press("Tab")
+            cur = page.evaluate(_KB_ACTIVE_JS)
+            if cur is None:
+                # 焦点落在 body / 未打标记的元素（如进入 iframe、或浏览器 UI）：
+                # 不立刻判死，继续按看能否走出来；连续超过一轮仍无新元素才记「未测完」。
+                if step - last_new > n + 2:
+                    truncated = True
+                    break
+                continue
+            i = cur["i"]
+            if i in reached:
+                # 又走到已到过的元素
+                if len(reached) >= n:
+                    break
+                if order and i == order[0]:
+                    # 回到页首第一个元素 = 走完一整圈；剩下的没走到的是「走不到」，不是焦点被困
+                    looped = True
+                    break
+                # 只在还没走全、且连续 N+2 次没走到新元素时，才判焦点被困
+                if step - last_new > n + 2:
+                    trap = True
+                    break
+            else:
+                reached.add(i)
+                order.append(i)
+                last_new = step
+                e = idx_map.get(i)
+                if e and cur.get("focused") == e.get("resting"):
+                    # 自身聚焦前后没变化，再看父级（:focus-within 把焦点框画在外层容器）有没有变化
+                    fp = cur.get("focusedParents") or []
+                    rp = e.get("restingParents") or []
+                    parent_changed = any(f != r for f, r in zip(fp, rp))
+                    if not parent_changed and e["sel"] not in no_focus:
+                        no_focus.append(e["sel"])
+                if len(reached) >= n:
+                    break  # 全部走到了，无需继续（不会被困）
+        m.kb_reached = len(reached)
+        m.kb_trap = trap
+        m.kb_truncated = truncated
+        # 真正被困（焦点在页内循环）或走完一圈仍有元素走不到，剩下的才算「走不到」；
+        # 焦点离开文档/未测完的算「未测」，不算走不到
+        if trap or looped:
+            m.kb_unreachable = [e["sel"] for e in kb if e["i"] not in reached]
+        else:
+            m.kb_unreachable = []
+        m.kb_no_focus_visible = no_focus
+    except Exception as e:  # noqa: BLE001
+        m.errors.append(f"键盘遍历未完成：{e}")
+
+
+def collect(url: str, timeout_ms: int = 30000, wait_ms: int = 3000, click: str | None = None, desktop: bool = False) -> RawMetrics:
     from datetime import datetime, timezone, timedelta
 
     m = RawMetrics(url=url)
+    m.is_mobile = not desktop
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -449,6 +893,12 @@ def collect(url: str, timeout_ms: int = 30000, wait_ms: int = 3000, click: str |
                             page = target  # 切到新标签页测，不测原来的普通版
                         else:
                             # 没新标签页：比指纹，识别「点到了入口但页面没变化」
+                            # 修复（12-27）：入口自身的悬停/聚焦变色（:hover/:focus 改色）
+                            # 会被误判成「页面变了」。先把鼠标移开、取消焦点、等样式还原，
+                            # 再取 after_fp，避免把普通版数字当成关怀版。
+                            page.mouse.move(0, 0)
+                            page.evaluate("() => document.activeElement && document.activeElement.blur()")
+                            page.wait_for_timeout(400)
                             after_fp = page.evaluate(_FP_JS)
                             if _same_page(before_fp, after_fp):
                                 m.page_unchanged = True
@@ -462,6 +912,8 @@ def collect(url: str, timeout_ms: int = 30000, wait_ms: int = 3000, click: str |
                 else:
                     m.final_url = page.url
                     data = page.evaluate(_JS)
+                    _measure_zoom(page, m)
+                    _measure_keyboard(page, m)
             except Exception as e:  # noqa: BLE001
                 m.errors.append(f"渲染/采集失败: {e}")
                 m.render_failed = True
@@ -475,6 +927,10 @@ def collect(url: str, timeout_ms: int = 30000, wait_ms: int = 3000, click: str |
 
     m.title = data.get("title") or ""
     m.viewport_meta = data.get("viewport_meta")
+    m.nontext_links = data.get("nontext_links") or 0
+    m.nontext_links_named = data.get("nontext_links_named") or 0
+    m.nontext_controls = data.get("nontext_controls") or 0
+    m.nontext_controls_named = data.get("nontext_controls_named") or 0
 
     m.body_font_px = data.get("body_font_px")
     m.main_font_px = data.get("main_font_px")
@@ -543,5 +999,15 @@ def collect(url: str, timeout_ms: int = 30000, wait_ms: int = 3000, click: str |
     m.n_imgs_labeled = data.get("imgs_labeled") or 0
     m.n_buttons = data.get("buttons") or 0
     m.n_buttons_labeled = data.get("buttons_labeled") or 0
+
+    # 键盘与结构（试验）：结构标记 + 取不到名称的元素（在 _JS 里已采，这里读回）
+    st = data.get("structure") or {}
+    m.structure_main = bool(st.get("main"))
+    m.structure_nav = bool(st.get("nav"))
+    m.structure_h1 = int(st.get("h1") or 0)
+    m.structure_headings = [int(x) for x in (st.get("headings") or [])]
+    m.structure_heading_skip = bool(st.get("heading_skip"))
+    m.structure_lang = st.get("lang") or ""
+    m.unnamed_elements = data.get("unnamed") or []
 
     return m
