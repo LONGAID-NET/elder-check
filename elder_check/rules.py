@@ -36,6 +36,13 @@ SCORE_PARTIAL = 1   # 部分达标
 SCORE_FAIL = 0      # 不达标
 
 
+# ---- 官方指标阈值（WZA 修订版评价体系·技术评价部分）----
+# 来源：中国互联网协会 wza.isc.org.cn 修订版评价体系（技术评价，公开 PDF，证据层级 T3）
+OFFICIAL_FONT_PC = 28      # PC 基础字型 ≥28px（权重 1）
+OFFICIAL_FONT_MOBILE = 18  # 移动基础字型 ≥18px（权重 3）
+OFFICIAL_ZOOM = 2.0        # 页面缩放 200%（PC 权重 2、移动权重 1）
+
+
 # ---- WCAG 对比度计算 ----
 
 def _linearize(c: float) -> float:
@@ -148,6 +155,31 @@ def score_text_labels(
     if ratio > 0.0:
         return SCORE_PARTIAL
     return SCORE_FAIL
+
+
+# ---- 官方指标判分（达标/不达标，非 2/1/0）----
+
+def official_font_pass(font_px: float | None, is_mobile: bool) -> bool | None:
+    """官方指标·字体大小：PC ≥28px / 移动 ≥18px。True=达标，False=不达标，None=未测到。
+
+    字号取正文文本样本中位数（与第 1 项同源）；PC/移动阈值分开。
+    """
+    if font_px is None:
+        return None
+    th = OFFICIAL_FONT_MOBILE if is_mobile else OFFICIAL_FONT_PC
+    return font_px >= th
+
+
+def official_nontext_pass(n_total: int, n_named: int) -> bool | None:
+    """官方指标·非文本链接/控件名称：全部有替代文本/名称=达标。None=无该元素（不适用）。"""
+    if n_total == 0:
+        return None
+    return n_named == n_total
+
+
+def official_zoom_pass(zoom_ok: bool | None) -> bool | None:
+    """官方指标·放大 200% 实测：无横向溢出=达标。None=未测到。"""
+    return zoom_ok
 
 
 # ---- 一票否决 ----

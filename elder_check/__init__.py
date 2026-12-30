@@ -14,6 +14,6 @@
 报告：report.py（诚实口径）
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]
