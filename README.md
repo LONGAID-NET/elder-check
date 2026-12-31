@@ -26,7 +26,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
 
 # 安装 Chromium 浏览器内核
-python -m playwright install chromium
+python3 -m playwright install chromium
 ```
 
 > 不用 venv、直接 `pip install` 时，Ubuntu 24.04 等系统会报 `externally-managed-environment`。
@@ -51,7 +51,7 @@ python -m playwright install chromium
 ## 一条命令出报告
 
 ```bash
-python -m elder_check "https://example.com"
+python3 -m elder_check "https://example.com"
 # 或装好后直接用入口脚本： elder-check "https://example.com"
 # 输出 Markdown 报告到 stdout，并写 ./output/适老化体检报告/<编号>.md
 ```
